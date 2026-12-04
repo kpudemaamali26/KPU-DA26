@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Bar, Pie } from 'react-chartjs-2';
+import QRCode from 'qrcode';
+import type { User as FirebaseUser } from 'firebase/auth';
 import {
   AlertCircle,
   CheckCircle2,
   Copy,
   Database,
   Download,
+  ExternalLink,
   FileSpreadsheet,
   KeyRound,
   Lock,
@@ -14,6 +17,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sheet,
   ShieldCheck,
   Trash2,
   Upload,
@@ -34,6 +38,22 @@ import {
   VoterRecord,
 } from '../types/evoting.ts';
 import { downloadVoterImportTemplate } from '../utils/exportReports.ts';
+import {
+  clearCachedSheetsAccessToken,
+  getCachedSheetsAccessToken,
+  initGoogleSheetsAuth,
+  signInGoogleSheets,
+  signOutGoogleSheets,
+} from '../lib/googleSheetsAuth.ts';
+import {
+  createNewElectionSpreadsheet,
+  extractSpreadsheetId,
+  fetchSpreadsheetMeta,
+  readDptFromSheet,
+  SheetsApiAuthError,
+  SpreadsheetMeta,
+  updateExistingTabWithElectionData,
+} from '../lib/googleSheetsApi.ts';
 
 interface AdminDashboardProps {
   onGlobalRefresh: () => void;
@@ -70,6 +90,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
     otpAuthUri: string;
     recoveryCodes: string[];
   } | null>(null);
+  const [setupQrDataUrl, setSetupQrDataUrl] = useState<string | null>(null);
 
   // Login + 2FA state
   const [loginIdentifier, setLoginIdentifier] = useState('');
@@ -78,8 +99,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
   const [twoFactorMeta, setTwoFactorMeta] = useState<{
     emailMasked: string;
     smtpOtpSent: boolean;
+    remainingRecoveryCodes?: number;
   } | null>(null);
   const [twoFactorCode, setTwoFactorCode] = useState('');
+
+  // Self-service 2FA Settings state (inside authenticated Settings tab)
+  const [twoFactorStatus, setTwoFactorStatus] = useState<{
+    email: string;
+    twoFactorEnabled: boolean;
+    remainingRecoveryCodes: number;
+    smtpConfigured: boolean;
+  } | null>(null);
+  const [securityPassword, setSecurityPassword] = useState('');
+  const [revealedTotp, setRevealedTotp] = useState<{
+    totpSecret: string;
+    otpAuthUri: string;
+    qrDataUrl: string;
+  } | null>(null);
+  const [enableTotpCheckCode, setEnableTotpCheckCode] = useState('');
+  const [regeneratedRecoveryCodes, setRegeneratedRecoveryCodes] = useState<string[] | null>(null);
+  const [securityBusy, setSecurityBusy] = useState(false);
 
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
@@ -90,6 +129,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
 
   // Dashboard data
   const [dashData, setDashData] = useState<{
+    storageEngine?: 'postgres' | 'sqlite';
     config: ElectionConfig;
     stats: ElectionStats;
     tally: CandidateTally[];
@@ -182,6 +222,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
     recoveryCodes: string[];
   } | null>(null);
   const [newAnnouncement, setNewAnnouncement] = useState({ title: '', body: '' });
+
+  // Google Sheets OAuth & sync state (access token held in memory only)
+  const [sheetsUser, setSheetsUser] = useState<FirebaseUser | null>(null);
+  const [sheetsToken, setSheetsToken] = useState<string | null>(null);
+  const [sheetsNeedsAuth, setSheetsNeedsAuth] = useState(true);
+  const [sheetsSigningIn, setSheetsSigningIn] = useState(false);
+  const [sheetsUrlInput, setSheetsUrlInput] = useState('');
+  const [sheetsMeta, setSheetsMeta] = useState<SpreadsheetMeta | null>(null);
+  const [selectedSheetTab, setSelectedSheetTab] = useState('');
+  const [sheetsBusy, setSheetsBusy] = useState(false);
+  const [lastSyncedSheetUrl, setLastSyncedSheetUrl] = useState<{ url: string; title: string } | null>(null);
+  const [pendingSheetExportConfirm, setPendingSheetExportConfirm] = useState<{
+    mode: 'create_new' | 'update_tally' | 'update_voters';
+    targetSpreadsheetTitle: string;
+    targetTabNames: string[];
+    rowCountSummary: string;
+    spreadsheetId?: string;
+    votersSnapshot: VoterRecord[];
+  } | null>(null);
+
+  useEffect(() => {
+    const unsubscribe = initGoogleSheetsAuth(
+      (user, token) => {
+        setSheetsUser(user);
+        setSheetsToken(token);
+        setSheetsNeedsAuth(false);
+      },
+      () => {
+        setSheetsUser(null);
+        setSheetsToken(null);
+        setSheetsNeedsAuth(true);
+      }
+    );
+    return () => unsubscribe();
+  }, []);
 
   const checkAuthStatus = useCallback(async () => {
     try {
@@ -283,6 +358,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
     }
   }, [adminToken, adminUser?.role, authFetch]);
 
+  const loadTwoFactorStatus = useCallback(async () => {
+    if (!adminToken) return;
+    const res = await authFetch('/api/admin/auth/2fa-status');
+    if (res.ok) {
+      const json = await res.json();
+      setTwoFactorStatus(json);
+    }
+  }, [adminToken, authFetch]);
+
   useEffect(() => {
     if (!adminToken) return;
     loadDashboard();
@@ -293,8 +377,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
       loadAudit();
       loadCandidates();
     }
-    if (activeTab === 'settings') loadAdminTeam();
-  }, [activeTab, adminToken, loadAdminTeam, loadAudit, loadCandidates, loadDashboard, loadTokens, loadVoters]);
+    if (activeTab === 'settings') {
+      loadTwoFactorStatus();
+      loadAdminTeam();
+    }
+  }, [activeTab, adminToken, loadAdminTeam, loadAudit, loadCandidates, loadDashboard, loadTokens, loadTwoFactorStatus, loadVoters]);
 
   // Handlers: First-run Setup
   const handleSetupSubmit = async (e: React.FormEvent) => {
@@ -318,6 +405,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
         return;
       }
       setSetupResult(json);
+      if (json.otpAuthUri) {
+        try {
+          const qr = await QRCode.toDataURL(json.otpAuthUri, { width: 180, margin: 1 });
+          setSetupQrDataUrl(qr);
+        } catch {
+          setSetupQrDataUrl(null);
+        }
+      }
       setLoginIdentifier(json.email);
       await checkAuthStatus();
     } catch {
@@ -343,8 +438,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
         setAuthError(json.error || 'Email/username atau kata sandi salah.');
         return;
       }
+      if (json.requiresTwoFactor === false && json.token) {
+        setAdminToken(json.token);
+        setAdminUser(json.admin);
+        setPreAuthToken(null);
+        setTwoFactorMeta(null);
+        setTwoFactorCode('');
+        setLoginPassword('');
+        return;
+      }
       setPreAuthToken(json.preAuthToken);
-      setTwoFactorMeta({ emailMasked: json.emailMasked, smtpOtpSent: json.smtpOtpSent });
+      setTwoFactorMeta({
+        emailMasked: json.emailMasked,
+        smtpOtpSent: json.smtpOtpSent,
+        remainingRecoveryCodes: json.remainingRecoveryCodes,
+      });
     } catch {
       setAuthError('Gagal terhubung ke server autentikasi.');
     } finally {
@@ -707,7 +815,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
   const handleDownloadBackup = async (format: 'sqlite' | 'json') => {
     const res = await authFetch(`/api/admin/backup?format=${format}`);
     if (!res.ok) {
-      setActionBanner({ type: 'error', text: 'Gagal mengunduh cadangan basis data.' });
+      let msg = 'Gagal mengunduh cadangan basis data.';
+      try {
+        const errJson = await res.json();
+        if (errJson?.error) msg = errJson.error;
+      } catch {
+        // ignore
+      }
+      setActionBanner({ type: 'error', text: msg });
       return;
     }
     const blob = await res.blob();
@@ -718,6 +833,273 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
     a.click();
     URL.revokeObjectURL(url);
     await loadAudit();
+  };
+
+  // Handlers: Google Sheets Connection, DPT Import & Confirmed Export
+  const handleGoogleSheetsSignIn = async () => {
+    setSheetsSigningIn(true);
+    setActionBanner(null);
+    try {
+      const result = await signInGoogleSheets();
+      setSheetsUser(result.user);
+      setSheetsToken(result.accessToken);
+      setSheetsNeedsAuth(false);
+      setActionBanner({
+        type: 'success',
+        text: `Terhubung ke Google Sheets sebagai ${result.user.email || result.user.displayName || 'Akun Google'}.`,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Gagal masuk dengan Google. Pastikan pop-up diizinkan dan domain terdaftar di Firebase Authorized Domains.';
+      setActionBanner({ type: 'error', text: msg });
+    } finally {
+      setSheetsSigningIn(false);
+    }
+  };
+
+  const handleGoogleSheetsDisconnect = async () => {
+    await signOutGoogleSheets();
+    setSheetsUser(null);
+    setSheetsToken(null);
+    setSheetsNeedsAuth(true);
+    setSheetsMeta(null);
+    setSelectedSheetTab('');
+  };
+
+  const handleLoadSpreadsheetMetadata = async () => {
+    const token = sheetsToken || getCachedSheetsAccessToken();
+    if (!token) {
+      setSheetsNeedsAuth(true);
+      setActionBanner({ type: 'error', text: 'Silakan masuk menggunakan tombol Sign in with Google terlebih dahulu.' });
+      return;
+    }
+    const spreadsheetId = extractSpreadsheetId(sheetsUrlInput);
+    if (!spreadsheetId) {
+      setActionBanner({
+        type: 'error',
+        text: 'Tautan atau ID Google Spreadsheet tidak valid. Tempel tautan lengkap dari Google Sheets.',
+      });
+      return;
+    }
+    setSheetsBusy(true);
+    setActionBanner(null);
+    try {
+      const meta = await fetchSpreadsheetMeta(token, spreadsheetId);
+      setSheetsMeta(meta);
+      setSelectedSheetTab(meta.sheets[0]?.title || '');
+      setActionBanner({
+        type: 'success',
+        text: `Spreadsheet "${meta.title}" ditemukan (${meta.sheets.length} tab). Pilih tab yang akan disinkronkan.`,
+      });
+    } catch (err) {
+      if (err instanceof SheetsApiAuthError) {
+        clearCachedSheetsAccessToken();
+        setSheetsToken(null);
+        setSheetsNeedsAuth(true);
+      }
+      setActionBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal membaca metadata Google Spreadsheet.',
+      });
+    } finally {
+      setSheetsBusy(false);
+    }
+  };
+
+  const handleImportFromGoogleSheets = async () => {
+    const token = sheetsToken || getCachedSheetsAccessToken();
+    if (!token || !sheetsMeta || !selectedSheetTab) {
+      setActionBanner({
+        type: 'error',
+        text: 'Hubungkan Google Sheets, periksa tautan spreadsheet, dan pilih tab sumber terlebih dahulu.',
+      });
+      return;
+    }
+    setSheetsBusy(true);
+    setActionBanner(null);
+    try {
+      const parsed = await readDptFromSheet(token, sheetsMeta.spreadsheetId, selectedSheetTab);
+      if (parsed.rows.length === 0) {
+        setActionBanner({
+          type: 'error',
+          text: `Tidak ditemukan baris pemilih valid di tab "${selectedSheetTab}" (${parsed.skippedInvalid} baris tidak valid).`,
+        });
+        return;
+      }
+
+      const res = await authFetch('/api/admin/voters/import-rows', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rows: parsed.rows,
+          sourceLabel: `${sheetsMeta.title} [${selectedSheetTab}]`,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setActionBanner({ type: 'error', text: json.error || 'Gagal menyimpan data pemilih dari Google Sheets.' });
+        return;
+      }
+
+      setActionBanner({
+        type: 'success',
+        text: `Impor dari Google Sheets "${sheetsMeta.title}" selesai: ${json.inserted} pemilih ditambahkan, ${
+          json.skipped + parsed.skippedInvalid
+        } baris dilewati/duplikat.`,
+      });
+      await loadVoters();
+      await loadDashboard();
+      onGlobalRefresh();
+    } catch (err) {
+      if (err instanceof SheetsApiAuthError) {
+        clearCachedSheetsAccessToken();
+        setSheetsToken(null);
+        setSheetsNeedsAuth(true);
+      }
+      setActionBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal mengimpor data pemilih dari Google Sheets.',
+      });
+    } finally {
+      setSheetsBusy(false);
+    }
+  };
+
+  const handleRequestSheetExportConfirm = async (mode: 'create_new' | 'update_tally' | 'update_voters') => {
+    const token = sheetsToken || getCachedSheetsAccessToken();
+    if (!token) {
+      setSheetsNeedsAuth(true);
+      setActionBanner({ type: 'error', text: 'Silakan masuk dengan Google terlebih dahulu.' });
+      return;
+    }
+    if (!dashData) {
+      setActionBanner({ type: 'error', text: 'Data pemilihan belum dimuat. Muat ulang dashboard.' });
+      return;
+    }
+    if (mode !== 'create_new' && (!sheetsMeta || !selectedSheetTab)) {
+      setActionBanner({
+        type: 'error',
+        text: 'Periksa tautan Spreadsheet dan pilih tab tujuan terlebih dahulu sebelum menimpa data tab.',
+      });
+      return;
+    }
+
+    // Ensure complete DPT snapshot is loaded for anonymized participation export
+    let votersSnapshot = voters;
+    if (votersSnapshot.length === 0) {
+      const res = await authFetch('/api/admin/voters?status=all');
+      if (res.ok) {
+        const json = await res.json();
+        votersSnapshot = (json.voters || []) as VoterRecord[];
+        setVoters(votersSnapshot);
+      }
+    }
+
+    if (mode === 'create_new') {
+      setPendingSheetExportConfirm({
+        mode: 'create_new',
+        targetSpreadsheetTitle: 'Spreadsheet Laporan Baru di Google Drive Anda',
+        targetTabNames: ['Rekap_Perolehan_Suara', 'Status_Partisipasi_DPT'],
+        rowCountSummary: `${dashData.tally.length} kandidat & ${votersSnapshot.length} data partisipasi DPT (tanpa pilihan suara individu)`,
+        votersSnapshot,
+      });
+      return;
+    }
+
+    setPendingSheetExportConfirm({
+      mode,
+      targetSpreadsheetTitle: sheetsMeta!.title,
+      targetTabNames: [selectedSheetTab],
+      spreadsheetId: sheetsMeta!.spreadsheetId,
+      rowCountSummary:
+        mode === 'update_tally'
+          ? `${dashData.tally.length} kandidat + ringkasan partisipasi (isi lama tab akan ditimpa)`
+          : `${votersSnapshot.length} data status partisipasi DPT teranonimisasi (isi lama tab akan ditimpa)`,
+      votersSnapshot,
+    });
+  };
+
+  const handleConfirmSheetExportExecute = async () => {
+    if (!pendingSheetExportConfirm || !dashData) return;
+    const token = sheetsToken || getCachedSheetsAccessToken();
+    if (!token) {
+      setPendingSheetExportConfirm(null);
+      setSheetsNeedsAuth(true);
+      setActionBanner({ type: 'error', text: 'Sesi Google berakhir. Silakan login ulang.' });
+      return;
+    }
+
+    const request = pendingSheetExportConfirm;
+    setSheetsBusy(true);
+    setActionBanner(null);
+
+    try {
+      let resultUrl = '';
+      let resultTitle = request.targetSpreadsheetTitle;
+      let resultId = request.spreadsheetId || '';
+      let rowsWritten = 0;
+
+      if (request.mode === 'create_new') {
+        const created = await createNewElectionSpreadsheet({
+          accessToken: token,
+          stats: dashData.stats,
+          tally: dashData.tally,
+          voters: request.votersSnapshot,
+          electionTitle: dashData.config.subtitle || dashData.config.title,
+        });
+        resultUrl = created.spreadsheetUrl;
+        resultTitle = created.title;
+        resultId = created.spreadsheetId;
+        rowsWritten = created.totalRowsWritten;
+      } else {
+        const updated = await updateExistingTabWithElectionData({
+          accessToken: token,
+          spreadsheetId: request.spreadsheetId!,
+          targetSheetTitle: request.targetTabNames[0],
+          mode: request.mode === 'update_tally' ? 'tally' : 'voters',
+          stats: dashData.stats,
+          tally: dashData.tally,
+          voters: request.votersSnapshot,
+          electionTitle: dashData.config.subtitle || dashData.config.title,
+        });
+        resultUrl = updated.spreadsheetUrl;
+        resultId = updated.spreadsheetId;
+        rowsWritten = updated.rowsWritten;
+      }
+
+      await authFetch('/api/admin/sheets-sync-log', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          spreadsheetId: resultId,
+          actionType: request.mode,
+          rowCount: rowsWritten,
+        }),
+      });
+
+      setLastSyncedSheetUrl({ url: resultUrl, title: resultTitle });
+      setPendingSheetExportConfirm(null);
+      setActionBanner({
+        type: 'success',
+        text: `Sinkronisasi ke Google Sheets "${resultTitle}" (${rowsWritten} baris) berhasil.`,
+      });
+      await loadAudit();
+    } catch (err) {
+      if (err instanceof SheetsApiAuthError) {
+        clearCachedSheetsAccessToken();
+        setSheetsToken(null);
+        setSheetsNeedsAuth(true);
+      }
+      setPendingSheetExportConfirm(null);
+      setActionBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menyinkronkan laporan ke Google Sheets.',
+      });
+    } finally {
+      setSheetsBusy(false);
+    }
   };
 
   // Handlers: Create RBAC Admin
@@ -741,6 +1123,111 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
     setNewAdminForm({ fullName: '', email: '', username: '', role: 'operator', password: '' });
     setActionBanner({ type: 'success', text: 'Akun admin baru berhasil dibuat.' });
     await loadAdminTeam();
+  };
+
+  // Handlers: Self-Service 2FA Security Settings
+  const handleRevealAuthenticatorSecret = async () => {
+    if (!securityPassword) {
+      setActionBanner({ type: 'error', text: 'Masukkan kata sandi admin Anda saat ini terlebih dahulu.' });
+      return;
+    }
+    setSecurityBusy(true);
+    setActionBanner(null);
+    try {
+      const res = await authFetch('/api/admin/auth/2fa/reveal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ currentPassword: securityPassword }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setActionBanner({ type: 'error', text: json.error || 'Gagal memuat kunci Authenticator.' });
+        return;
+      }
+      const qrDataUrl = await QRCode.toDataURL(json.otpAuthUri, { width: 192, margin: 1 });
+      setRevealedTotp({
+        totpSecret: json.totpSecret,
+        otpAuthUri: json.otpAuthUri,
+        qrDataUrl,
+      });
+      setActionBanner({
+        type: 'success',
+        text: 'QR Code & kunci Authenticator berhasil dibuka. Scan dengan aplikasi Google Authenticator di HP Anda.',
+      });
+    } catch {
+      setActionBanner({ type: 'error', text: 'Gagal memproses QR Code Authenticator.' });
+    } finally {
+      setSecurityBusy(false);
+    }
+  };
+
+  const handleToggleTwoFactor = async (nextEnabled: boolean) => {
+    if (!securityPassword) {
+      setActionBanner({ type: 'error', text: 'Masukkan kata sandi admin Anda saat ini untuk mengubah pengaturan 2FA.' });
+      return;
+    }
+    if (nextEnabled && !enableTotpCheckCode.trim()) {
+      setActionBanner({
+        type: 'error',
+        text: 'Masukkan kode 6-digit dari aplikasi Google Authenticator untuk memastikan 2FA sudah siap digunakan.',
+      });
+      return;
+    }
+    setSecurityBusy(true);
+    setActionBanner(null);
+    try {
+      const res = await authFetch('/api/admin/auth/2fa/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentPassword: securityPassword,
+          enabled: nextEnabled,
+          verificationCode: nextEnabled ? enableTotpCheckCode.trim() : undefined,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setActionBanner({ type: 'error', text: json.error || 'Gagal memperbarui status 2FA.' });
+        return;
+      }
+      setEnableTotpCheckCode('');
+      setActionBanner({ type: 'success', text: json.message });
+      await loadTwoFactorStatus();
+      await loadAudit();
+    } catch {
+      setActionBanner({ type: 'error', text: 'Gagal menghubungi server untuk memperbarui status 2FA.' });
+    } finally {
+      setSecurityBusy(false);
+    }
+  };
+
+  const handleRegenerateRecoveryCodes = async () => {
+    if (!securityPassword) {
+      setActionBanner({ type: 'error', text: 'Masukkan kata sandi admin Anda saat ini untuk membuat ulang kode pemulihan.' });
+      return;
+    }
+    setSecurityBusy(true);
+    setActionBanner(null);
+    try {
+      const res = await authFetch('/api/admin/auth/2fa/regenerate-recovery', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ currentPassword: securityPassword }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setActionBanner({ type: 'error', text: json.error || 'Gagal membuat ulang kode pemulihan.' });
+        return;
+      }
+      setRegeneratedRecoveryCodes(json.recoveryCodes || []);
+      setActionBanner({ type: 'success', text: json.message });
+      await loadTwoFactorStatus();
+      await loadAudit();
+    } catch {
+      setActionBanner({ type: 'error', text: 'Gagal menghubungi server untuk membuat kode pemulihan baru.' });
+    } finally {
+      setSecurityBusy(false);
+    }
   };
 
   // ============================================================================
@@ -769,8 +1256,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
             <p className="text-sm text-[#5C412E]">
               Simpan kunci Authenticator 2FA dan kode pemulihan satu kali pakai berikut. Informasi ini hanya ditampilkan satu kali.
             </p>
-            <div className="rounded-lg border border-[#C8B7A4] bg-[#F4EFEA] p-4">
-              <p className="text-xs font-semibold text-[#7A5E42]">Kunci Rahasia TOTP Authenticator (Base32)</p>
+            <div className="rounded-lg border border-[#C8B7A4] bg-[#F4EFEA] p-4 space-y-3">
+              <p className="text-xs font-semibold text-[#7A5E42]">
+                Scan QR Code dengan Google Authenticator / Authy (atau salin kunci Base32)
+              </p>
+              {setupQrDataUrl && (
+                <div className="flex justify-center rounded-lg border border-[#C8B7A4] bg-white p-3">
+                  <img src={setupQrDataUrl} alt="QR Code Authenticator 2FA" className="h-40 w-40" />
+                </div>
+              )}
               <div className="mt-1 flex items-center justify-between gap-2">
                 <code className="font-mono text-sm font-semibold text-[#3A1D0F] break-all">
                   {setupResult.totpSecret}
@@ -786,7 +1280,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
               </div>
             </div>
             <div className="rounded-lg border border-[#C8B7A4] bg-[#F4EFEA] p-4">
-              <p className="text-xs font-semibold text-[#7A5E42]">Kode Pemulihan 2FA (Gunakan bila tanpa aplikasi Authenticator)</p>
+              <p className="text-xs font-semibold text-[#7A5E42]">Kode Pemulihan 2FA Darurat (Sekali Pakai)</p>
               <div className="mt-2 grid grid-cols-2 gap-2">
                 {setupResult.recoveryCodes.map((code) => (
                   <code key={code} className="rounded border border-[#C8B7A4] bg-white px-2.5 py-1.5 text-center font-mono text-xs font-semibold text-[#3A1D0F]">
@@ -924,9 +1418,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
               <p className="mt-2 text-sm text-[#5C412E]">
                 Akun <span className="font-mono font-medium text-[#3A1D0F]">{twoFactorMeta?.emailMasked}</span> terverifikasi.
                 {twoFactorMeta?.smtpOtpSent
-                  ? ' Kode OTP 6-digit telah dikirim ke email Anda atau gunakan aplikasi Authenticator.'
-                  : ' Masukkan kode 6-digit dari aplikasi Authenticator TOTP atau salah satu Kode Pemulihan (KPU-XXXX-XXXX).'}
+                  ? ' Masukkan kode OTP 6-digit dari email Anda atau dari aplikasi Google Authenticator.'
+                  : ' Masukkan kode 6-digit dari aplikasi Google Authenticator (tidak pernah habis), atau kode pemulihan darurat (KPU-XXXX-XXXX) bila belum memasang Authenticator.'}
               </p>
+              <div className="mt-3 rounded-lg border border-[#C8B7A4] bg-[#F4EFEA] p-3 text-xs leading-relaxed text-[#5C412E]">
+                <p>
+                  <strong className="text-[#3A1D0F]">Tips agar kode tidak habis:</strong> Kode pemulihan bersifat sekali pakai
+                  {typeof twoFactorMeta?.remainingRecoveryCodes === 'number'
+                    ? ` (tersisa ${twoFactorMeta.remainingRecoveryCodes} kode). `
+                    : '. '}
+                  Setelah masuk ke dashboard, buka tab <strong className="text-[#3A1D0F]">Pengaturan & Keamanan 2FA</strong> untuk memindai QR Code ke Google Authenticator atau menonaktifkan 2FA login sementara.
+                </p>
+              </div>
             </div>
 
             <div>
@@ -980,7 +1483,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
     { id: 'tokens', label: 'Manajemen Token Unik', visible: true },
     { id: 'candidates', label: 'Manajemen Kandidat', visible: true },
     { id: 'audit', label: 'Audit & Cadangan Data', visible: true },
-    { id: 'settings', label: 'Pengaturan & Tim Admin', visible: isSuperAdmin },
+    {
+      id: 'settings',
+      label: isSuperAdmin ? 'Pengaturan & Keamanan 2FA' : 'Pengaturan Keamanan 2FA',
+      visible: true,
+    },
   ];
 
   const stats = dashData?.stats;
@@ -1025,6 +1532,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
                 onClick={() => {
                   setAdminToken(null);
                   setAdminUser(null);
+                  setSecurityPassword('');
+                  setRevealedTotp(null);
+                  setRegeneratedRecoveryCodes(null);
+                  setTwoFactorStatus(null);
                 }}
                 className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg border border-[#C8B7A4] bg-white px-4 py-2 text-xs font-semibold text-[#3A1D0F] hover:bg-[#F4EFEA]"
               >
@@ -1309,6 +1820,123 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
                       </button>
                     </div>
                   </div>
+                </div>
+              )}
+
+              {/* Google Sheets Live DPT Sync */}
+              {canEditData && (
+                <div className="rounded-xl border border-[#C8B7A4] bg-white p-6 space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-4">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <Sheet className="h-5 w-5 text-[#7A5E42]" />
+                        <h2 className="font-serif text-base font-semibold text-[#3A1D0F]">
+                          Sinkronisasi DPT Langsung dari Google Sheets
+                        </h2>
+                      </div>
+                      <p className="mt-1 text-xs text-[#5C412E]">
+                        Impor daftar pemilih resmi langsung dari Google Spreadsheet panitia tanpa perlu mengunduh berkas terlebih dahulu.
+                      </p>
+                    </div>
+                    {sheetsNeedsAuth || !sheetsToken ? (
+                      <button
+                        type="button"
+                        onClick={handleGoogleSheetsSignIn}
+                        disabled={sheetsSigningIn}
+                        className="gsi-material-button inline-flex h-10 items-center gap-3 rounded-lg border border-[#747775] bg-white px-3.5 text-xs font-semibold text-[#1F1F1F] transition-colors hover:bg-[#F8F9FA] disabled:opacity-60"
+                      >
+                        <span className="gsi-material-button-icon flex h-5 w-5 items-center justify-center">
+                          <svg viewBox="0 0 48 48" className="block h-4 w-4" aria-hidden="true">
+                            <path
+                              fill="#EA4335"
+                              d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                            />
+                            <path
+                              fill="#4285F4"
+                              d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                            />
+                            <path
+                              fill="#FBBC05"
+                              d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                            />
+                            <path
+                              fill="#34A853"
+                              d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                            />
+                            <path fill="none" d="M0 0h48v48H0z" />
+                          </svg>
+                        </span>
+                        <span className="gsi-material-button-contents">
+                          {sheetsSigningIn ? 'Menghubungkan...' : 'Sign in with Google'}
+                        </span>
+                      </button>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded-lg border border-[#C8B7A4] bg-[#F4EFEA] px-3 py-1.5 text-xs font-medium text-[#3A1D0F]">
+                          Google: {sheetsUser?.email || 'Terhubung'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleGoogleSheetsDisconnect}
+                          className="rounded-lg border border-[#C8B7A4] bg-white px-3 py-1.5 text-xs font-semibold text-[#5C412E] hover:bg-[#F4EFEA]"
+                        >
+                          Putuskan
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {!sheetsNeedsAuth && sheetsToken && (
+                    <div className="space-y-3 border-t border-[#C8B7A4]/60 pt-4">
+                      <div className="flex flex-col gap-2 sm:flex-row">
+                        <input
+                          type="text"
+                          value={sheetsUrlInput}
+                          onChange={(e) => setSheetsUrlInput(e.target.value)}
+                          placeholder="Tempel tautan Google Spreadsheet (https://docs.google.com/spreadsheets/d/...) atau ID Spreadsheet"
+                          className="flex-1 rounded-lg border border-[#C8B7A4] px-3 py-2 text-xs text-[#3A1D0F] focus:border-[#3A1D0F] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={sheetsBusy}
+                          onClick={handleLoadSpreadsheetMetadata}
+                          className="min-h-[38px] rounded-lg border border-[#A98E70] bg-[#F4EFEA] px-4 py-2 text-xs font-semibold text-[#3A1D0F] hover:bg-[#C8B7A4]/40 disabled:opacity-60"
+                        >
+                          {sheetsBusy ? 'Memuat...' : 'Periksa Tab'}
+                        </button>
+                      </div>
+
+                      {sheetsMeta && (
+                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#C8B7A4] bg-[#FBF9F6] p-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-semibold text-[#3A1D0F]">
+                              {sheetsMeta.title}
+                            </span>
+                            <select
+                              value={selectedSheetTab}
+                              onChange={(e) => setSelectedSheetTab(e.target.value)}
+                              className="rounded-lg border border-[#C8B7A4] bg-white px-3 py-1.5 text-xs font-medium text-[#3A1D0F] focus:border-[#3A1D0F] focus:outline-none"
+                            >
+                              {sheetsMeta.sheets.map((s) => (
+                                <option key={s.sheetId} value={s.title}>
+                                  Tab: {s.title}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={sheetsBusy || !selectedSheetTab}
+                            onClick={handleImportFromGoogleSheets}
+                            className="inline-flex min-h-[38px] items-center gap-2 rounded-lg bg-[#3A1D0F] px-4 py-2 text-xs font-semibold text-[#FBF9F6] hover:bg-[#522B17] disabled:opacity-60"
+                          >
+                            <Upload className="h-3.5 w-3.5 text-[#C8B7A4]" />
+                            Impor DPT dari Tab Terpilih
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1924,6 +2552,158 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
                 </div>
               )}
 
+              {/* Google Sheets Report Synchronization Card */}
+              <div className="rounded-xl border border-[#C8B7A4] bg-white p-6 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Sheet className="h-5 w-5 text-[#7A5E42]" />
+                      <h2 className="font-serif text-base font-semibold text-[#3A1D0F]">
+                        Ekspor & Sinkronisasi Laporan ke Google Sheets
+                      </h2>
+                    </div>
+                    <p className="mt-1 text-xs leading-relaxed text-[#5C412E]">
+                      Simpan rekap perolehan suara sah dan status partisipasi DPT (tanpa pilihan suara individu) ke Google Sheets resmi panitia KPU.
+                    </p>
+                  </div>
+                  {sheetsNeedsAuth || !sheetsToken ? (
+                    <button
+                      type="button"
+                      onClick={handleGoogleSheetsSignIn}
+                      disabled={sheetsSigningIn}
+                      className="gsi-material-button inline-flex h-10 items-center gap-3 rounded-lg border border-[#747775] bg-white px-3.5 text-xs font-semibold text-[#1F1F1F] transition-colors hover:bg-[#F8F9FA] disabled:opacity-60"
+                    >
+                      <span className="gsi-material-button-icon flex h-5 w-5 items-center justify-center">
+                        <svg viewBox="0 0 48 48" className="block h-4 w-4" aria-hidden="true">
+                          <path
+                            fill="#EA4335"
+                            d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                          />
+                          <path
+                            fill="#4285F4"
+                            d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                          />
+                          <path
+                            fill="#FBBC05"
+                            d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                          />
+                          <path
+                            fill="#34A853"
+                            d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                          />
+                          <path fill="none" d="M0 0h48v48H0z" />
+                        </svg>
+                      </span>
+                      <span className="gsi-material-button-contents">
+                        {sheetsSigningIn ? 'Menghubungkan...' : 'Sign in with Google'}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded-lg border border-[#C8B7A4] bg-[#F4EFEA] px-3 py-1.5 text-xs font-medium text-[#3A1D0F]">
+                        Google: {sheetsUser?.email || 'Terhubung'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleGoogleSheetsDisconnect}
+                        className="rounded-lg border border-[#C8B7A4] bg-white px-3 py-1.5 text-xs font-semibold text-[#5C412E] hover:bg-[#F4EFEA]"
+                      >
+                        Putuskan
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {lastSyncedSheetUrl && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#14532D]/30 bg-[#F4EFEA] px-4 py-2.5 text-xs text-[#3A1D0F]">
+                    <span>
+                      Terakhir disinkronkan: <strong>{lastSyncedSheetUrl.title}</strong>
+                    </span>
+                    <a
+                      href={lastSyncedSheetUrl.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-[#3A1D0F] underline hover:text-[#7A5E42]"
+                    >
+                      Buka Google Spreadsheet
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  </div>
+                )}
+
+                {!sheetsNeedsAuth && sheetsToken && (
+                  <div className="space-y-4 border-t border-[#C8B7A4]/60 pt-4">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={sheetsBusy}
+                        onClick={() => handleRequestSheetExportConfirm('create_new')}
+                        className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#3A1D0F] px-4 py-2 text-xs font-semibold text-[#FBF9F6] hover:bg-[#522B17] disabled:opacity-60"
+                      >
+                        <Sheet className="h-4 w-4 text-[#C8B7A4]" />
+                        Buat Spreadsheet Laporan Baru
+                      </button>
+                    </div>
+
+                    <div className="space-y-3 rounded-lg border border-[#C8B7A4] bg-[#FBF9F6] p-4">
+                      <p className="text-xs font-semibold text-[#3A1D0F]">
+                        Atau perbarui tab pada Spreadsheet yang sudah ada:
+                      </p>
+                      <div className="flex flex-col gap-2 sm:flex-row">
+                        <input
+                          type="text"
+                          value={sheetsUrlInput}
+                          onChange={(e) => setSheetsUrlInput(e.target.value)}
+                          placeholder="Tempel tautan atau ID Google Spreadsheet tujuan"
+                          className="flex-1 rounded-lg border border-[#C8B7A4] bg-white px-3 py-2 text-xs text-[#3A1D0F] focus:border-[#3A1D0F] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={sheetsBusy}
+                          onClick={handleLoadSpreadsheetMetadata}
+                          className="min-h-[38px] rounded-lg border border-[#A98E70] bg-white px-4 py-2 text-xs font-semibold text-[#3A1D0F] hover:bg-[#F4EFEA] disabled:opacity-60"
+                        >
+                          Periksa Tab
+                        </button>
+                      </div>
+                      {sheetsMeta && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <select
+                            value={selectedSheetTab}
+                            onChange={(e) => setSelectedSheetTab(e.target.value)}
+                            className="rounded-lg border border-[#C8B7A4] bg-white px-3 py-1.5 text-xs font-medium text-[#3A1D0F] focus:border-[#3A1D0F] focus:outline-none"
+                          >
+                            {sheetsMeta.sheets.map((s) => (
+                              <option key={s.sheetId} value={s.title}>
+                                {sheetsMeta.title} — Tab: {s.title}
+                              </option>
+                            ))}
+                          </select>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              disabled={sheetsBusy || !selectedSheetTab}
+                              onClick={() => handleRequestSheetExportConfirm('update_tally')}
+                              className="rounded-lg border border-[#A98E70] bg-white px-3 py-1.5 text-xs font-semibold text-[#3A1D0F] hover:bg-[#F4EFEA] disabled:opacity-60"
+                            >
+                              Tulis Rekap Suara ke Tab Ini
+                            </button>
+                            <button
+                              type="button"
+                              disabled={sheetsBusy || !selectedSheetTab}
+                              onClick={() => handleRequestSheetExportConfirm('update_voters')}
+                              className="rounded-lg border border-[#A98E70] bg-white px-3 py-1.5 text-xs font-semibold text-[#3A1D0F] hover:bg-[#F4EFEA] disabled:opacity-60"
+                            >
+                              Tulis Partisipasi DPT ke Tab Ini
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {isSuperAdmin && (
                 <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
                   {/* Database Backup */}
@@ -1931,26 +2711,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
                     <div className="flex items-center gap-2">
                       <Database className="h-5 w-5 text-[#7A5E42]" />
                       <h3 className="font-serif text-base font-semibold text-[#3A1D0F]">
-                        Cadangan Basis Data (Backup)
+                        Cadangan Basis Data ({dashData?.storageEngine === 'postgres' ? 'Cloud PostgreSQL' : 'SQLite'})
                       </h3>
                     </div>
                     <p className="text-xs leading-relaxed text-[#5C412E]">
-                      Unduh salinan snapshot basis data SQLite penuh atau arsip JSON audit resmi untuk penyimpanan luar jaringan panitia KPU.
+                      {dashData?.storageEngine === 'postgres'
+                        ? 'Server berjalan pada Cloud PostgreSQL permanen. Unduh arsip JSON audit resmi atau sinkronkan laporan ke Google Sheets panitia.'
+                        : 'Unduh salinan snapshot basis data SQLite penuh atau arsip JSON audit resmi untuk penyimpanan luar jaringan panitia KPU.'}
                     </p>
                     <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleDownloadBackup('sqlite')}
-                        className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#3A1D0F] px-4 py-2 text-xs font-semibold text-[#FBF9F6] hover:bg-[#522B17]"
-                      >
-                        <Download className="h-4 w-4 text-[#C8B7A4]" />
-                        Unduh Backup SQLite (.db)
-                      </button>
+                      {dashData?.storageEngine !== 'postgres' && (
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadBackup('sqlite')}
+                          className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#3A1D0F] px-4 py-2 text-xs font-semibold text-[#FBF9F6] hover:bg-[#522B17]"
+                        >
+                          <Download className="h-4 w-4 text-[#C8B7A4]" />
+                          Unduh Backup SQLite (.db)
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => handleDownloadBackup('json')}
                         className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-[#A98E70] bg-white px-4 py-2 text-xs font-semibold text-[#3A1D0F] hover:bg-[#F4EFEA]"
                       >
+                        <Download className="h-4 w-4 text-[#7A5E42]" />
                         Unduh Arsip Audit (.json)
                       </button>
                     </div>
@@ -2074,10 +2859,184 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
             </div>
           )}
 
-          {/* TAB 6: PENGATURAN, PENGUMUMAN & TIM ADMIN */}
-          {activeTab === 'settings' && isSuperAdmin && config && (
+          {/* TAB 6: PENGATURAN, KEAMANAN 2FA, PENGUMUMAN & TIM ADMIN */}
+          {activeTab === 'settings' && (
             <div className="space-y-6">
+              {/* Self-Service 2FA & Authenticator Manager */}
+              <div className="rounded-xl border border-[#C8B7A4] bg-white p-6 space-y-5">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="h-5 w-5 text-[#7A5E42]" />
+                      <h2 className="font-serif text-lg font-semibold text-[#3A1D0F]">
+                        Keamanan Akun & Autentikasi Dua Faktor (2FA)
+                      </h2>
+                    </div>
+                    <p className="mt-1 text-xs leading-relaxed text-[#5C412E]">
+                      Pasang <strong>Google Authenticator / Authy</strong> agar Anda mendapatkan kode 6-digit otomatis setiap 30 detik (tidak pernah habis), atau nonaktifkan kewajiban 2FA saat login jika ingin masuk hanya dengan kata sandi.
+                    </p>
+                  </div>
+                  {twoFactorStatus && (
+                    <div className="flex flex-col items-end gap-1">
+                      <span
+                        className={`rounded-lg border px-3 py-1 text-xs font-semibold ${
+                          twoFactorStatus.twoFactorEnabled
+                            ? 'border-[#14532D]/30 bg-[#F4EFEA] text-[#14532D]'
+                            : 'border-[#A98E70] bg-[#FBF9F6] text-[#7A5E42]'
+                        }`}
+                      >
+                        {twoFactorStatus.twoFactorEnabled
+                          ? '2FA Login: AKTIF'
+                          : '2FA Login: NONAKTIF (Kata Sandi Saja)'}
+                      </span>
+                      <span className="font-mono text-xs text-[#7A5E42]">
+                        Sisa Kode Pemulihan Darurat: {twoFactorStatus.remainingRecoveryCodes}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-xl border border-[#C8B7A4] bg-[#FBF9F6] p-4 space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#3A1D0F]">
+                      Konfirmasi Kata Sandi Admin Saat Ini
+                    </label>
+                    <input
+                      type="password"
+                      value={securityPassword}
+                      onChange={(e) => setSecurityPassword(e.target.value)}
+                      placeholder="Masukkan kata sandi login Anda untuk membuka pengaturan 2FA"
+                      className="mt-1.5 w-full rounded-lg border border-[#C8B7A4] bg-white px-3 py-2 text-sm text-[#3A1D0F] focus:border-[#3A1D0F] focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={securityBusy}
+                      onClick={handleRevealAuthenticatorSecret}
+                      className="inline-flex min-h-[38px] items-center gap-2 rounded-lg bg-[#3A1D0F] px-4 py-2 text-xs font-semibold text-[#FBF9F6] hover:bg-[#522B17] disabled:opacity-60"
+                    >
+                      <KeyRound className="h-3.5 w-3.5 text-[#C8B7A4]" />
+                      Tampilkan QR Code & Kunci Authenticator
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={securityBusy}
+                      onClick={handleRegenerateRecoveryCodes}
+                      className="inline-flex min-h-[38px] items-center gap-2 rounded-lg border border-[#A98E70] bg-white px-4 py-2 text-xs font-semibold text-[#3A1D0F] hover:bg-[#F4EFEA] disabled:opacity-60"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5 text-[#7A5E42]" />
+                      Buat 6 Kode Pemulihan Baru
+                    </button>
+
+                    {twoFactorStatus?.twoFactorEnabled && (
+                      <button
+                        type="button"
+                        disabled={securityBusy}
+                        onClick={() => handleToggleTwoFactor(false)}
+                        className="inline-flex min-h-[38px] items-center gap-2 rounded-lg border border-[#C8B7A4] bg-[#F4EFEA] px-4 py-2 text-xs font-semibold text-[#3A1D0F] hover:bg-[#C8B7A4]/40 disabled:opacity-60"
+                      >
+                        Nonaktifkan 2FA Saat Login
+                      </button>
+                    )}
+                  </div>
+
+                  {twoFactorStatus && !twoFactorStatus.twoFactorEnabled && (
+                    <div className="flex flex-wrap items-center gap-2 border-t border-[#C8B7A4]/60 pt-3">
+                      <input
+                        type="text"
+                        value={enableTotpCheckCode}
+                        onChange={(e) => setEnableTotpCheckCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="Kode 6-digit Authenticator"
+                        className="w-52 rounded-lg border border-[#C8B7A4] bg-white px-3 py-2 font-mono text-xs text-[#3A1D0F] focus:border-[#3A1D0F] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={securityBusy}
+                        onClick={() => handleToggleTwoFactor(true)}
+                        className="inline-flex min-h-[38px] items-center gap-2 rounded-lg bg-[#3A1D0F] px-4 py-2 text-xs font-semibold text-[#FBF9F6] hover:bg-[#522B17] disabled:opacity-60"
+                      >
+                        Aktifkan Kembali 2FA Saat Login
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {revealedTotp && (
+                  <div className="grid grid-cols-1 gap-4 rounded-xl border border-[#A98E70] bg-[#F4EFEA] p-5 sm:grid-cols-12">
+                    <div className="flex justify-center sm:col-span-4">
+                      <div className="rounded-xl border border-[#C8B7A4] bg-white p-3">
+                        <img
+                          src={revealedTotp.qrDataUrl}
+                          alt="QR Code Google Authenticator"
+                          className="h-44 w-44"
+                        />
+                      </div>
+                    </div>
+                    <div className="space-y-3 sm:col-span-8">
+                      <h3 className="font-serif text-sm font-semibold text-[#3A1D0F]">
+                        Cara Menghubungkan ke Google Authenticator:
+                      </h3>
+                      <ol className="list-decimal space-y-1 pl-4 text-xs text-[#5C412E]">
+                        <li>Buka aplikasi <strong>Google Authenticator</strong> (atau Authy / Microsoft Authenticator) di HP Anda.</li>
+                        <li>Ketuk tombol <strong>+ → Pindai kode QR</strong> lalu arahkan kamera ke QR Code di samping.</li>
+                        <li>Setelah tersimpan, gunakan <strong>kode angka 6-digit</strong> yang muncul di aplikasi setiap kali login (kode ini otomatis berganti setiap 30 detik dan tidak pernah habis).</li>
+                      </ol>
+                      <div className="rounded-lg border border-[#C8B7A4] bg-white p-3">
+                        <p className="text-[11px] font-semibold text-[#7A5E42]">
+                          Kunci Setup Manual (Base32):
+                        </p>
+                        <div className="mt-1 flex items-center justify-between gap-2">
+                          <code className="font-mono text-xs font-semibold text-[#3A1D0F] break-all">
+                            {revealedTotp.totpSecret}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => navigator.clipboard.writeText(revealedTotp.totpSecret)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-[#C8B7A4] bg-[#F4EFEA] px-2.5 py-1 text-xs font-medium text-[#3A1D0F] hover:bg-[#C8B7A4]/35"
+                          >
+                            <Copy className="h-3 w-3" />
+                            Salin
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {regeneratedRecoveryCodes && regeneratedRecoveryCodes.length > 0 && (
+                  <div className="rounded-xl border border-[#A98E70] bg-[#F4EFEA] p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-[#3A1D0F]">
+                        6 Kode Pemulihan Darurat Baru (Simpan sekarang — hanya tampil sekali):
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => navigator.clipboard.writeText(regeneratedRecoveryCodes.join('\n'))}
+                        className="inline-flex items-center gap-1 rounded border border-[#C8B7A4] bg-white px-2.5 py-1 text-xs font-medium text-[#3A1D0F] hover:bg-[#F4EFEA]"
+                      >
+                        <Copy className="h-3 w-3" />
+                        Salin Semua
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                      {regeneratedRecoveryCodes.map((code) => (
+                        <code
+                          key={code}
+                          className="rounded border border-[#C8B7A4] bg-white px-2.5 py-1.5 text-center font-mono text-xs font-semibold text-[#3A1D0F]"
+                        >
+                          {code}
+                        </code>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Official Announcements Publisher */}
+              {isSuperAdmin && config && (
               <div className="rounded-xl border border-[#C8B7A4] bg-white p-6 space-y-4">
                 <h2 className="font-serif text-lg font-semibold text-[#3A1D0F]">
                   Terbitkan Pengumuman Resmi KPU
@@ -2123,8 +3082,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
                   </button>
                 </div>
               </div>
+              )}
 
               {/* RBAC Admin Creation */}
+              {isSuperAdmin && config && (
               <div className="rounded-xl border border-[#C8B7A4] bg-white p-6 space-y-5">
                 <div className="flex items-center gap-2">
                   <Users className="h-5 w-5 text-[#7A5E42]" />
@@ -2224,10 +3185,77 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onGlobalRefresh 
                   </table>
                 </div>
               </div>
+              )}
             </div>
           )}
         </div>
       </div>
+
+      {/* Mandatory Explicit User Confirmation Modal before Mutating Google Sheets */}
+      {pendingSheetExportConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="sheets-confirm-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 px-4"
+        >
+          <div className="w-full max-w-lg rounded-2xl border border-[#C8B7A4] bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-[#C8B7A4] bg-[#F4EFEA]">
+                <Sheet className="h-5 w-5 text-[#3A1D0F]" />
+              </div>
+              <div>
+                <h3 id="sheets-confirm-title" className="font-serif text-lg font-semibold text-[#3A1D0F]">
+                  Konfirmasi Sinkronisasi Google Sheets
+                </h3>
+                <p className="mt-1 text-xs text-[#5C412E]">
+                  {pendingSheetExportConfirm.mode === 'create_new'
+                    ? 'Anda akan membuat Google Spreadsheet baru di akun Google Anda untuk menyimpan laporan rekapitulasi resmi.'
+                    : 'Anda akan membersihkan dan menimpa seluruh isi tab Google Sheets berikut dengan data terbaru dari server.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-[#C8B7A4] bg-[#FBF9F6] p-4 text-xs text-[#3A1D0F]">
+              <div>
+                <span className="font-semibold text-[#7A5E42]">Spreadsheet Tujuan: </span>
+                <span>{pendingSheetExportConfirm.targetSpreadsheetTitle}</span>
+              </div>
+              <div>
+                <span className="font-semibold text-[#7A5E42]">Tab Terdampak: </span>
+                <span className="font-mono">{pendingSheetExportConfirm.targetTabNames.join(', ')}</span>
+              </div>
+              <div>
+                <span className="font-semibold text-[#7A5E42]">Cakupan Data: </span>
+                <span>{pendingSheetExportConfirm.rowCountSummary}</span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={sheetsBusy}
+                onClick={() => setPendingSheetExportConfirm(null)}
+                className="min-h-[40px] rounded-lg border border-[#C8B7A4] bg-white px-4 py-2 text-xs font-semibold text-[#3A1D0F] hover:bg-[#F4EFEA] disabled:opacity-60"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={sheetsBusy}
+                onClick={handleConfirmSheetExportExecute}
+                className="min-h-[40px] rounded-lg bg-[#3A1D0F] px-5 py-2 text-xs font-semibold text-[#FBF9F6] hover:bg-[#522B17] disabled:opacity-60"
+              >
+                {sheetsBusy
+                  ? 'Menyinkronkan...'
+                  : pendingSheetExportConfirm.mode === 'create_new'
+                  ? 'Ya, Buat & Tulis Spreadsheet'
+                  : 'Ya, Timpa Data Tab Ini'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

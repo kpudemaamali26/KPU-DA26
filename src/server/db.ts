@@ -1,23 +1,190 @@
-import Database from 'better-sqlite3';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import type BetterSqlite3 from 'better-sqlite3';
+import { Pool, PoolClient } from 'pg';
+import { setRuntimeSessionSecret } from './crypto.ts';
+
+const PG_CONNECTION_STRING = (
+  process.env.DATABASE_URL ||
+  process.env.POSTGRES_URL ||
+  process.env.POSTGRES_PRISMA_URL ||
+  ''
+).trim();
+
+export const isPostgres = Boolean(PG_CONNECTION_STRING);
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 const DB_PATH = path.resolve(DATA_DIR, 'evoting.db');
 
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-if (!fs.existsSync(UPLOADS_DIR)) {
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+let pgPool: Pool | null = null;
+let sqliteDb: BetterSqlite3.Database | null = null;
+let sqliteQueue: Promise<void> = Promise.resolve();
+let initPromise: Promise<void> | null = null;
+
+export interface DbRunResult {
+  changes: number;
+  lastInsertRowid: number;
 }
 
-export const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
-db.pragma('busy_timeout = 5000');
+export interface DbExecutor {
+  get<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined>;
+  all<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
+  run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
+  insert(sql: string, params?: unknown[]): Promise<DbRunResult>;
+}
+
+function toPgSql(sql: string): string {
+  let index = 0;
+  return sql.replace(/\?/g, () => `$${++index}`);
+}
+
+function isLocalPg(connStr: string): boolean {
+  return connStr.includes('localhost') || connStr.includes('127.0.0.1');
+}
+
+async function getSqlite(): Promise<BetterSqlite3.Database> {
+  if (sqliteDb) return sqliteDb;
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(UPLOADS_DIR)) {
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  }
+  const mod = await import('better-sqlite3');
+  const Database = mod.default;
+  sqliteDb = new Database(DB_PATH);
+  sqliteDb.pragma('journal_mode = WAL');
+  sqliteDb.pragma('foreign_keys = ON');
+  sqliteDb.pragma('busy_timeout = 5000');
+  return sqliteDb;
+}
+
+function getPgPool(): Pool {
+  if (pgPool) return pgPool;
+  pgPool = new Pool({
+    connectionString: PG_CONNECTION_STRING,
+    ssl: isLocalPg(PG_CONNECTION_STRING) ? false : { rejectUnauthorized: false },
+    max: 10,
+  });
+  return pgPool;
+}
+
+function createPgExecutor(client: Pool | PoolClient): DbExecutor {
+  return {
+    async get<T>(sql: string, params: unknown[] = []): Promise<T | undefined> {
+      const res = await client.query(toPgSql(sql), params);
+      return (res.rows[0] as T | undefined) ?? undefined;
+    },
+    async all<T>(sql: string, params: unknown[] = []): Promise<T[]> {
+      const res = await client.query(toPgSql(sql), params);
+      return res.rows as T[];
+    },
+    async run(sql: string, params: unknown[] = []): Promise<{ changes: number }> {
+      const res = await client.query(toPgSql(sql), params);
+      return { changes: res.rowCount ?? 0 };
+    },
+    async insert(sql: string, params: unknown[] = []): Promise<DbRunResult> {
+      const trimmed = sql.trim().replace(/;+$/, '');
+      const pgSql = /\bRETURNING\b/i.test(trimmed) ? toPgSql(trimmed) : `${toPgSql(trimmed)} RETURNING id`;
+      const res = await client.query(pgSql, params);
+      return {
+        changes: res.rowCount ?? 0,
+        lastInsertRowid: Number(res.rows[0]?.id ?? 0),
+      };
+    },
+  };
+}
+
+function createSqliteExecutor(instance: BetterSqlite3.Database): DbExecutor {
+  return {
+    async get<T>(sql: string, params: unknown[] = []): Promise<T | undefined> {
+      return instance.prepare(sql).get(...params) as T | undefined;
+    },
+    async all<T>(sql: string, params: unknown[] = []): Promise<T[]> {
+      return instance.prepare(sql).all(...params) as T[];
+    },
+    async run(sql: string, params: unknown[] = []): Promise<{ changes: number }> {
+      const info = instance.prepare(sql).run(...params);
+      return { changes: info.changes };
+    },
+    async insert(sql: string, params: unknown[] = []): Promise<DbRunResult> {
+      const info = instance.prepare(sql).run(...params);
+      return {
+        changes: info.changes,
+        lastInsertRowid: Number(info.lastInsertRowid),
+      };
+    },
+  };
+}
+
+export const db = {
+  async get<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | undefined> {
+    if (isPostgres) {
+      return createPgExecutor(getPgPool()).get<T>(sql, params);
+    }
+    return createSqliteExecutor(await getSqlite()).get<T>(sql, params);
+  },
+
+  async all<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+    if (isPostgres) {
+      return createPgExecutor(getPgPool()).all<T>(sql, params);
+    }
+    return createSqliteExecutor(await getSqlite()).all<T>(sql, params);
+  },
+
+  async run(sql: string, params: unknown[] = []): Promise<{ changes: number }> {
+    if (isPostgres) {
+      return createPgExecutor(getPgPool()).run(sql, params);
+    }
+    return createSqliteExecutor(await getSqlite()).run(sql, params);
+  },
+
+  async insert(sql: string, params: unknown[] = []): Promise<DbRunResult> {
+    if (isPostgres) {
+      return createPgExecutor(getPgPool()).insert(sql, params);
+    }
+    return createSqliteExecutor(await getSqlite()).insert(sql, params);
+  },
+
+  async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
+    if (isPostgres) {
+      const client = await getPgPool().connect();
+      try {
+        await client.query('BEGIN');
+        const result = await fn(createPgExecutor(client));
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    const instance = await getSqlite();
+    const runTx = async (): Promise<T> => {
+      instance.exec('BEGIN IMMEDIATE');
+      try {
+        const result = await fn(createSqliteExecutor(instance));
+        instance.exec('COMMIT');
+        return result;
+      } catch (err) {
+        instance.exec('ROLLBACK');
+        throw err;
+      }
+    };
+
+    const next = sqliteQueue.then(runTx, runTx);
+    sqliteQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  },
+};
 
 export function getDbFilePath(): string {
   return DB_PATH;
@@ -27,15 +194,24 @@ export function getUploadsDir(): string {
   return UPLOADS_DIR;
 }
 
-export function initDatabase(): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS system_meta (
+export function createSqliteBackup(destPath: string): Promise<void> {
+  if (!sqliteDb) {
+    return Promise.reject(new Error('SQLite backup hanya tersedia pada mode SQLite lokal.'));
+  }
+  return sqliteDb.backup(destPath).then(() => undefined);
+}
+
+async function runSchemaAndSeed(): Promise<void> {
+  const idCol = isPostgres ? 'SERIAL PRIMARY KEY' : 'INTEGER PRIMARY KEY AUTOINCREMENT';
+  const blobCol = isPostgres ? 'BYTEA' : 'BLOB';
+
+  const statements = [
+    `CREATE TABLE IF NOT EXISTS system_meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS admins (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+    )`,
+    `CREATE TABLE IF NOT EXISTS admins (
+      id ${idCol},
       email TEXT UNIQUE NOT NULL,
       username TEXT UNIQUE NOT NULL,
       full_name TEXT NOT NULL,
@@ -46,28 +222,23 @@ export function initDatabase(): void {
       is_active INTEGER NOT NULL DEFAULT 1,
       last_login_at TEXT,
       created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS admin_recovery_codes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      admin_id INTEGER NOT NULL,
+    )`,
+    `CREATE TABLE IF NOT EXISTS admin_recovery_codes (
+      id ${idCol},
+      admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
       code_hash TEXT NOT NULL,
-      used_at TEXT,
-      FOREIGN KEY(admin_id) REFERENCES admins(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS admin_email_otps (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      admin_id INTEGER NOT NULL,
+      used_at TEXT
+    )`,
+    `CREATE TABLE IF NOT EXISTS admin_email_otps (
+      id ${idCol},
+      admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
       otp_hash TEXT NOT NULL,
       expires_at TEXT NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0,
       used_at TEXT,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY(admin_id) REFERENCES admins(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS election_config (
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS election_config (
       id INTEGER PRIMARY KEY CHECK(id = 1),
       org_name TEXT NOT NULL,
       organizer_name TEXT NOT NULL,
@@ -81,10 +252,9 @@ export function initDatabase(): void {
       announcements_json TEXT NOT NULL,
       rules_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS candidates (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+    )`,
+    `CREATE TABLE IF NOT EXISTS candidates (
+      id ${idCol},
       ballot_number INTEGER UNIQUE NOT NULL,
       full_name TEXT NOT NULL,
       commissariat TEXT NOT NULL,
@@ -95,10 +265,9 @@ export function initDatabase(): void {
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS voters (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+    )`,
+    `CREATE TABLE IF NOT EXISTS voters (
+      id ${idCol},
       full_name TEXT NOT NULL,
       email TEXT UNIQUE NOT NULL,
       commissariat TEXT NOT NULL,
@@ -109,11 +278,10 @@ export function initDatabase(): void {
       voted_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS voter_tokens (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      voter_id INTEGER NOT NULL,
+    )`,
+    `CREATE TABLE IF NOT EXISTS voter_tokens (
+      id ${idCol},
+      voter_id INTEGER NOT NULL REFERENCES voters(id) ON DELETE CASCADE,
       token_hash TEXT UNIQUE NOT NULL,
       token_mask TEXT NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('active', 'used', 'expired', 'revoked')),
@@ -122,33 +290,26 @@ export function initDatabase(): void {
       delivery_status TEXT NOT NULL DEFAULT 'pending',
       delivery_note TEXT DEFAULT '',
       used_at TEXT,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY(voter_id) REFERENCES voters(id) ON DELETE CASCADE
-    );
-
-    -- Tabel suara terpisah secara struktural: TIDAK ADA kolom voter_id, email, ataupun token_id
-    CREATE TABLE IF NOT EXISTS ballots (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS ballots (
+      id ${idCol},
       ballot_receipt_code TEXT UNIQUE NOT NULL,
-      candidate_id INTEGER NOT NULL,
+      candidate_id INTEGER NOT NULL REFERENCES candidates(id),
       is_valid INTEGER NOT NULL DEFAULT 1,
-      cast_bucket TEXT NOT NULL,
-      FOREIGN KEY(candidate_id) REFERENCES candidates(id)
-    );
-
-    CREATE TABLE IF NOT EXISTS official_corrections (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cast_bucket TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS official_corrections (
+      id ${idCol},
       berita_acara_no TEXT NOT NULL,
-      candidate_id INTEGER NOT NULL,
+      candidate_id INTEGER NOT NULL REFERENCES candidates(id),
       delta_votes INTEGER NOT NULL,
       reason TEXT NOT NULL,
       authorized_by TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY(candidate_id) REFERENCES candidates(id)
-    );
-
-    CREATE TABLE IF NOT EXISTS audit_logs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS audit_logs (
+      id ${idCol},
       actor_email TEXT NOT NULL,
       actor_role TEXT NOT NULL,
       action TEXT NOT NULL,
@@ -157,27 +318,44 @@ export function initDatabase(): void {
       details TEXT NOT NULL,
       ip_address TEXT NOT NULL,
       created_at TEXT NOT NULL
-    );
+    )`,
+    `CREATE TABLE IF NOT EXISTS uploaded_photos (
+      filename TEXT PRIMARY KEY,
+      mime_type TEXT NOT NULL,
+      data ${blobCol} NOT NULL,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_voters_email ON voters(email)`,
+    `CREATE INDEX IF NOT EXISTS idx_voters_has_voted ON voters(has_voted)`,
+    `CREATE INDEX IF NOT EXISTS idx_tokens_hash ON voter_tokens(token_hash)`,
+    `CREATE INDEX IF NOT EXISTS idx_tokens_voter_status ON voter_tokens(voter_id, status)`,
+    `CREATE INDEX IF NOT EXISTS idx_ballots_candidate ON ballots(candidate_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC)`,
+  ];
 
-    CREATE INDEX IF NOT EXISTS idx_voters_email ON voters(email);
-    CREATE INDEX IF NOT EXISTS idx_voters_has_voted ON voters(has_voted);
-    CREATE INDEX IF NOT EXISTS idx_tokens_hash ON voter_tokens(token_hash);
-    CREATE INDEX IF NOT EXISTS idx_tokens_voter_status ON voter_tokens(voter_id, status);
-    CREATE INDEX IF NOT EXISTS idx_ballots_candidate ON ballots(candidate_id);
-    CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
-  `);
+  for (const stmt of statements) {
+    await db.run(stmt);
+  }
 
   const now = new Date().toISOString();
 
-  // Ensure token_pepper exists
-  const pepperRow = db.prepare('SELECT value FROM system_meta WHERE key = ?').get('token_pepper') as { value: string } | undefined;
-  if (!pepperRow) {
-    const pepper = crypto.randomBytes(32).toString('hex');
-    db.prepare('INSERT INTO system_meta (key, value) VALUES (?, ?)').run('token_pepper', pepper);
+  // Ensure token_pepper and session_secret exist persistently in system_meta
+  await db.run(
+    'INSERT INTO system_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING',
+    ['token_pepper', crypto.randomBytes(32).toString('hex')]
+  );
+  await db.run(
+    'INSERT INTO system_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING',
+    ['session_secret', crypto.randomBytes(32).toString('hex')]
+  );
+
+  const sessionMeta = await db.get<{ value: string }>('SELECT value FROM system_meta WHERE key = ?', ['session_secret']);
+  if (sessionMeta?.value) {
+    setRuntimeSessionSecret(sessionMeta.value);
   }
 
   // Seed election_config if absent
-  const configRow = db.prepare('SELECT id FROM election_config WHERE id = 1').get();
+  const configRow = await db.get<{ id: number }>('SELECT id FROM election_config WHERE id = 1');
   if (!configRow) {
     const defaultSchedule = [
       {
@@ -247,87 +425,91 @@ export function initDatabase(): void {
       'Setelah suara dikirimkan, hak pilih terkunci otomatis dan bukti partisipasi anonim diterbitkan tanpa mencantumkan nama kandidat pilihan.',
     ];
 
-    db.prepare(`
-      INSERT INTO election_config (
+    await db.run(
+      `INSERT INTO election_config (
         id, org_name, organizer_name, title, subtitle, status, results_published,
         voting_start, voting_end, schedule_json, announcements_json, rules_json, updated_at
-      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      'DEMA AMALI Nasional',
-      'Komisi Pemilihan Umum (KPU) DEMA AMALI',
-      'E-Voting DEMA AMALI Nasional',
-      'Pemilihan Ketua Umum DEMA AMALI Nasional Periode 2026/2027',
-      'active',
-      0,
-      '2026-12-04T00:00:00.000Z',
-      '2026-12-07T23:59:59.000Z',
-      JSON.stringify(defaultSchedule),
-      JSON.stringify(defaultAnnouncements),
-      JSON.stringify(defaultRules),
-      now
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+      [
+        'DEMA AMALI Nasional',
+        'Komisi Pemilihan Umum (KPU) DEMA AMALI',
+        'E-Voting DEMA AMALI Nasional',
+        'Pemilihan Ketua Umum DEMA AMALI Nasional Periode 2026/2027',
+        'active',
+        0,
+        '2026-12-04T00:00:00.000Z',
+        '2026-12-07T23:59:59.000Z',
+        JSON.stringify(defaultSchedule),
+        JSON.stringify(defaultAnnouncements),
+        JSON.stringify(defaultRules),
+        now,
+      ]
     );
   }
 
   // Seed candidates if empty
-  const candidateCount = (db.prepare('SELECT COUNT(*) as c FROM candidates').get() as { c: number }).c;
-  if (candidateCount === 0) {
-    const insertCandidate = db.prepare(`
-      INSERT INTO candidates (ballot_number, full_name, commissariat, photo_url, short_bio, vision, mission_json, is_active, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-    `);
+  const candCountRow = await db.get<{ c: number | string }>('SELECT COUNT(*) as c FROM candidates');
+  if (Number(candCountRow?.c || 0) === 0) {
+    const seedCandidates = [
+      {
+        ballot_number: 1,
+        full_name: 'Ahmad Fauzan Al-Farisi',
+        commissariat: 'Komisariat UIN Syarif Hidayatullah Jakarta',
+        photo_url: '/src/assets/images/kandidat_01_portrait_1796393228646.jpg',
+        short_bio:
+          'Ketua Bidang Kajian Strategis & Advokasi Kebijakan Publik (2024–2026). Aktif mengawal forum konsolidasi mahasiswa lintas wilayah dan advokasi pendidikan tinggi nasional.',
+        vision:
+          'Mewujudkan DEMA AMALI Nasional yang progresif, berbasis riset kebijakan, dan berakar kuat pada sinergi seluruh komisariat nusantara.',
+        missions: [
+          'Membangun pusat kajian kebijakan mahasiswa nasional yang responsif terhadap isu sosial dan pendidikan.',
+          'Memperkuat tata kelola organisasi digital yang transparan, akuntabel, dan terintegrasi antar wilayah.',
+          'Memperluas program kaderisasi kepemimpinan dan pengabdian masyarakat berbasis kolaborasi kampus.',
+        ],
+      },
+      {
+        ballot_number: 2,
+        full_name: 'Nadia Azzahra Putri',
+        commissariat: 'Komisariat UIN Sunan Kalijaga Yogyakarta',
+        photo_url: '/src/assets/images/kandidat_02_portrait_1796393228655.jpg',
+        short_bio:
+          'Sekretaris Jenderal Forum Mahasiswa Wilayah Jawa Tengah–DIY (2024–2026). Berpengalaman mengelola tata kelola organisasi, penguatan literasi demokrasi, dan diplomasi antar lembaga.',
+        vision:
+          'Menjadikan DEMA AMALI Nasional sebagai rumah kolaborasi intelektual yang inklusif, berintegritas, dan berdampak nyata bagi mahasiswa Indonesia.',
+        missions: [
+          'Mengakselerasi pemerataan kapasitas kepemimpinan dan kesetaraan ruang partisipasi di seluruh komisariat.',
+          'Mendorong kemandirian ekonomi kreatif mahasiswa melalui inkubator kewirausahaan sosial.',
+          'Menghadirkan sistem pelaporan kinerja pengurus pusat yang terbuka dan dapat diaudit anggota.',
+        ],
+      },
+      {
+        ballot_number: 3,
+        full_name: 'Muhammad Rizky Pratama',
+        commissariat: 'Komisariat Universitas Hasanuddin Makassar',
+        photo_url: '/src/assets/images/kandidat_03_portrait_1796393230451.jpg',
+        short_bio:
+          'Koordinator Wilayah Indonesia Timur DEMA AMALI (2024–2026). Fokus pada penguatan konektivitas regional, solidaritas mahasiswa daerah, dan pengawalan pembangunan berkelanjutan.',
+        vision:
+          'Mengokohkan persatuan gerak mahasiswa dari barat hingga timur Indonesia demi kedaulatan intelektual dan keadilan sosial.',
+        missions: [
+          'Menjembatani kesenjangan koordinasi dan akses program nasional bagi komisariat di luar Pulau Jawa.',
+          'Menginisiasi forum dialog tahunan mahasiswa dengan pemangku kebijakan daerah dan nasional.',
+          'Memperkokoh etika keorganisasian serta regenerasi kader yang berkarakter amanah dan visioner.',
+        ],
+      },
+    ];
 
-    insertCandidate.run(
-      1,
-      'Ahmad Fauzan Al-Farisi',
-      'Komisariat UIN Syarif Hidayatullah Jakarta',
-      '/src/assets/images/kandidat_01_portrait_1796393228646.jpg',
-      'Ketua Bidang Kajian Strategis & Advokasi Kebijakan Publik (2024–2026). Aktif mengawal forum konsolidasi mahasiswa lintas wilayah dan advokasi pendidikan tinggi nasional.',
-      'Mewujudkan DEMA AMALI Nasional yang progresif, berbasis riset kebijakan, dan berakar kuat pada sinergi seluruh komisariat nusantara.',
-      JSON.stringify([
-        'Membangun pusat kajian kebijakan mahasiswa nasional yang responsif terhadap isu sosial dan pendidikan.',
-        'Memperkuat tata kelola organisasi digital yang transparan, akuntabel, dan terintegrasi antar wilayah.',
-        'Memperluas program kaderisasi kepemimpinan dan pengabdian masyarakat berbasis kolaborasi kampus.',
-      ]),
-      now,
-      now
-    );
-
-    insertCandidate.run(
-      2,
-      'Nadia Azzahra Putri',
-      'Komisariat UIN Sunan Kalijaga Yogyakarta',
-      '/src/assets/images/kandidat_02_portrait_1796393228655.jpg',
-      'Sekretaris Jenderal Forum Mahasiswa Wilayah Jawa Tengah–DIY (2024–2026). Berpengalaman mengelola tata kelola organisasi, penguatan literasi demokrasi, dan diplomasi antar lembaga.',
-      'Menjadikan DEMA AMALI Nasional sebagai rumah kolaborasi intelektual yang inklusif, berintegritas, dan berdampak nyata bagi mahasiswa Indonesia.',
-      JSON.stringify([
-        'Mengakselerasi pemerataan kapasitas kepemimpinan dan kesetaraan ruang partisipasi di seluruh komisariat.',
-        'Mendorong kemandirian ekonomi kreatif mahasiswa melalui inkubator kewirausahaan sosial.',
-        'Menghadirkan sistem pelaporan kinerja pengurus pusat yang terbuka dan dapat diaudit anggota.',
-      ]),
-      now,
-      now
-    );
-
-    insertCandidate.run(
-      3,
-      'Muhammad Rizky Pratama',
-      'Komisariat Universitas Hasanuddin Makassar',
-      '/src/assets/images/kandidat_03_portrait_1796393230451.jpg',
-      'Koordinator Wilayah Indonesia Timur DEMA AMALI (2024–2026). Fokus pada penguatan konektivitas regional, solidaritas mahasiswa daerah, dan pengawalan pembangunan berkelanjutan.',
-      'Mengokohkan persatuan gerak mahasiswa dari barat hingga timur Indonesia demi kedaulatan intelektual dan keadilan sosial.',
-      JSON.stringify([
-        'Menjembatani kesenjangan koordinasi dan akses program nasional bagi komisariat di luar Pulau Jawa.',
-        'Menginisiasi forum dialog tahunan mahasiswa dengan pemangku kebijakan daerah dan nasional.',
-        'Memperkokoh etika keorganisasian serta regenerasi kader yang berkarakter amanah dan visioner.',
-      ]),
-      now,
-      now
-    );
+    for (const c of seedCandidates) {
+      await db.run(
+        `INSERT INTO candidates (ballot_number, full_name, commissariat, photo_url, short_bio, vision, mission_json, is_active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(ballot_number) DO NOTHING`,
+        [c.ballot_number, c.full_name, c.commissariat, c.photo_url, c.short_bio, c.vision, JSON.stringify(c.missions), now, now]
+      );
+    }
   }
 
-  // Seed initial verified DPT registry (no fake votes, all has_voted = 0)
-  const voterCount = (db.prepare('SELECT COUNT(*) as c FROM voters').get() as { c: number }).c;
-  if (voterCount === 0) {
+  // Seed initial verified DPT registry if empty
+  const voterCountRow = await db.get<{ c: number | string }>('SELECT COUNT(*) as c FROM voters');
+  if (Number(voterCountRow?.c || 0) === 0) {
     const initialVoters = [
       { full_name: 'Fajar Ramadhan', email: 'fajar.ramadhan@student.uinjkt.ac.id', commissariat: 'Komisariat UIN Syarif Hidayatullah Jakarta', nim: '112205100001' },
       { full_name: 'Siti Nurhaliza', email: 'siti.nurhaliza@uin-suka.ac.id', commissariat: 'Komisariat UIN Sunan Kalijaga Yogyakarta', nim: '22104010018' },
@@ -340,22 +522,32 @@ export function initDatabase(): void {
       { full_name: 'Bagus Prasetyo', email: 'bagus.prasetyo@student.unair.ac.id', commissariat: 'Komisariat Universitas Airlangga Surabaya', nim: '07221123305' },
       { full_name: 'Nabila Khairunnisa', email: 'nabila.khairunnisa@mhs.unpad.ac.id', commissariat: 'Komisariat Universitas Padjadjaran Bandung', nim: '17011022003' },
     ];
-    const insertVoter = db.prepare(`
-      INSERT INTO voters (full_name, email, commissariat, nim, is_verified_dpt, has_voted, created_at, updated_at)
-      VALUES (?, ?, ?, ?, 1, 0, ?, ?)
-    `);
     for (const v of initialVoters) {
-      insertVoter.run(v.full_name, v.email.toLowerCase(), v.commissariat, v.nim, now, now);
+      await db.run(
+        `INSERT INTO voters (full_name, email, commissariat, nim, is_verified_dpt, has_voted, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, 0, ?, ?) ON CONFLICT(email) DO NOTHING`,
+        [v.full_name, v.email.toLowerCase(), v.commissariat, v.nim, now, now]
+      );
     }
   }
 }
 
-export function getTokenPepper(): string {
-  const row = db.prepare('SELECT value FROM system_meta WHERE key = ?').get('token_pepper') as { value: string };
-  return row.value;
+export function ensureDatabaseReady(): Promise<void> {
+  if (!initPromise) {
+    initPromise = runSchemaAndSeed().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
 }
 
-export function writeAuditLog(params: {
+export async function getTokenPepper(): Promise<string> {
+  const row = await db.get<{ value: string }>('SELECT value FROM system_meta WHERE key = ?', ['token_pepper']);
+  return row?.value || '';
+}
+
+export async function writeAuditLog(params: {
   actorEmail: string;
   actorRole: string;
   action: string;
@@ -363,18 +555,19 @@ export function writeAuditLog(params: {
   targetId: string;
   details: string;
   ipAddress: string;
-}): void {
-  db.prepare(`
-    INSERT INTO audit_logs (actor_email, actor_role, action, target_type, target_id, details, ip_address, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    params.actorEmail,
-    params.actorRole,
-    params.action,
-    params.targetType,
-    params.targetId,
-    params.details,
-    params.ipAddress,
-    new Date().toISOString()
+}): Promise<void> {
+  await db.run(
+    `INSERT INTO audit_logs (actor_email, actor_role, action, target_type, target_id, details, ip_address, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      params.actorEmail,
+      params.actorRole,
+      params.action,
+      params.targetType,
+      params.targetId,
+      params.details,
+      params.ipAddress,
+      new Date().toISOString(),
+    ]
   );
 }

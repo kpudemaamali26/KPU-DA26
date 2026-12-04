@@ -1,11 +1,19 @@
 import crypto from 'crypto';
 
 const IN_MEMORY_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+let runtimeDbSessionSecret: string | null = null;
+
+export function setRuntimeSessionSecret(secret: string): void {
+  if (secret && secret.length >= 16) {
+    runtimeDbSessionSecret = secret;
+  }
+}
 
 function getSessionSecret(): string {
-  return process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-    ? process.env.SESSION_SECRET
-    : IN_MEMORY_SESSION_SECRET;
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) {
+    return process.env.SESSION_SECRET;
+  }
+  return runtimeDbSessionSecret || IN_MEMORY_SESSION_SECRET;
 }
 
 export function hashPassword(password: string): string {
