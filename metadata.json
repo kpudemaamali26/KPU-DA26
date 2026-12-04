@@ -1,0 +1,6 @@
+{
+  "name": "E-Voting DEMA AMALI Nasional",
+  "description": "Sistem pemungutan suara elektronik resmi Pemilihan Ketua Umum DEMA AMALI Nasional Periode 2026/2027 oleh Komisi Pemilihan Umum (KPU) DEMA AMALI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
